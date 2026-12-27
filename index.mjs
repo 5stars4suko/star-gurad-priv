@@ -7,10 +7,12 @@ import {initPrivateTemplate,applyPrivateTemplate} from './private-template.mjs';
 import {privatePreview} from './private-template-policy.mjs';
 import {interactionAdmin} from './permissions.mjs';
 import {startServer} from './server.mjs';
+import {initTickets,ticketCommand,handleTicket,ticketChannelDeleted} from './tickets.mjs';
+import {initPanels,panelCommand,handlePanel} from './panels.mjs';
 const enabled=process.env.DISCORD_ENABLED==='true',guild=process.env.PRIVATE_GUILD_ID,secret=process.env.MINECRAFT_BRIDGE_TOKEN;
 if(!guildOK(guild)||!keyOK(secret)||!process.env.DATABASE_URL)throw Error('Configure PRIVATE_GUILD_ID, a separate 64-character lowercase hex bridge key, and DATABASE_URL.');
 const db=new pg.Pool({connectionString:process.env.DATABASE_URL});
-await initMinecraft(db);await initPrivateTemplate(db);
+await initMinecraft(db);await initPrivateTemplate(db);await initTickets(db);await initPanels(db);
 await db.query("CREATE TABLE IF NOT EXISTS pv_cases(id bigserial PRIMARY KEY,guild text,actor text,target text,action text,reason text,created timestamptz DEFAULT now()); CREATE TABLE IF NOT EXISTS pv_template_limits(guild text PRIMARY KEY,updated timestamptz);");
 let client=null;
 if(enabled){
@@ -24,15 +26,19 @@ if(enabled){
   if(name==='timeout')s.addIntegerOption(o=>o.setName('minutes').setDescription('Minutes').setRequired(true).setMinValue(1).setMaxValue(1440));
   if(name==='kick'||name==='ban')s.addStringOption(o=>o.setName('confirm').setDescription('Type CONFIRM').setRequired(true));return s;
  });
- const commands=[minecraftCommand(),template,moderate];
+ const commands=[minecraftCommand(),template,moderate,ticketCommand(),panelCommand()];
+ client.on(Events.ChannelDelete,ch=>ticketChannelDeleted(db,ch).catch(e=>console.error("Ticket channel cleanup failed",e.code||"error")));
  client.once(Events.ClientReady,async()=>{
   const g=client.guilds.cache.get(guild);if(!g){console.error('Authorized configured guild not available.');return;}
   // Single configured guild; never registers global commands or joins any servers.
   try{await g.commands.set(commands.map(c=>c.toJSON()));console.log('Private server tools ready.');}catch(e){console.error('Command registration failed',e.code||'error');}
  });
  client.on(Events.InteractionCreate,async i=>{
-  if(!i.isChatInputCommand()||i.guildId!==guild)return;
+  if(i.guildId!==guild)return;
   try{
+   if(await handlePanel(i,db))return;
+   if(await handleTicket(i,db))return;
+   if(!i.isChatInputCommand())return;
    if(await handleMinecraft(i,db))return;
    await i.deferReply({flags:MessageFlags.Ephemeral});
    if(i.commandName==='template'){
