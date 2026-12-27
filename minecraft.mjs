@@ -29,13 +29,17 @@ async function storePlayer(c,g,p){
  await c.query('INSERT INTO pv_mc_players(guild,uuid,name,stats,last_seen) VALUES($1,$2,$3,$4,now()) ON CONFLICT(guild,uuid) DO UPDATE SET name=EXCLUDED.name,stats=EXCLUDED.stats,last_seen=now()',[g,p.uuid,p.name,{playTicks:p.playTicks,kills:p.kills,deaths:p.deaths,mobKills:p.mobKills}]);
  await c.query('UPDATE pv_mc_links SET name=$3 WHERE guild=$1 AND uuid=$2',[g,p.uuid,p.name]);
 }
-export async function queueWhitelist(db,guild,actor,action,name){
+// Call inside a transaction holding the guild whitelist advisory lock.
+export async function enqueueWhitelistLocked(c,guild,actor,action,name){
  if(!jobOK(action,name))throw Error('Choose add/remove and a valid Minecraft username.');
- const id=randomUUID(),c=await db.connect();
- try{await c.query('BEGIN');await c.query('SELECT pg_advisory_xact_lock(hashtext($1))',[guild+':whitelist']);
  const count=(await c.query("SELECT count(*)::int AS n FROM pv_mc_jobs WHERE guild=$1 AND status IN ('pending','running')",[guild])).rows[0].n;if(count>=20)throw Error('Whitelist queue is full.');
  const recent=(await c.query("SELECT 1 FROM pv_mc_jobs WHERE guild=$1 AND actor=$2 AND created>now()-interval '5 seconds' LIMIT 1",[guild,actor])).rowCount;if(recent)throw Error('Wait five seconds before another whitelist change.');
- await c.query('INSERT INTO pv_mc_jobs(id,guild,actor,action,name) VALUES($1,$2,$3,$4,$5)',[id,guild,actor,action,name]);await c.query('COMMIT');return id;
+ const id=randomUUID();
+ await c.query('INSERT INTO pv_mc_jobs(id,guild,actor,action,name) VALUES($1,$2,$3,$4,$5)',[id,guild,actor,action,name]);return id;
+}
+export async function queueWhitelist(db,guild,actor,action,name){
+ const c=await db.connect();
+ try{await c.query('BEGIN');await c.query('SELECT pg_advisory_xact_lock(hashtext($1))',[guild+':whitelist']);const id=await enqueueWhitelistLocked(c,guild,actor,action,name);await c.query('COMMIT');return id;
  }catch(e){await c.query('ROLLBACK').catch(()=>{});throw e;}finally{c.release();}
 }
 async function recordHeartbeat(db,g,body){

@@ -9,15 +9,16 @@ import {interactionAdmin} from './permissions.mjs';
 import {startServer} from './server.mjs';
 import {initTickets,ticketCommand,handleTicket,ticketChannelDeleted} from './tickets.mjs';
 import {initPanels,panelCommand,handlePanel} from './panels.mjs';
+import {whitelistChannelEnabled,initWhitelistChannel,whitelistChannelCommand,handleWhitelistChannelCommand,handleWhitelistMessage,startWhitelistNotifications} from './whitelist-channel.mjs';
 const enabled=process.env.DISCORD_ENABLED==='true',guild=process.env.PRIVATE_GUILD_ID,secret=process.env.MINECRAFT_BRIDGE_TOKEN;
 if(!guildOK(guild)||!keyOK(secret)||!process.env.DATABASE_URL)throw Error('Configure PRIVATE_GUILD_ID, a separate 64-character lowercase hex bridge key, and DATABASE_URL.');
 const db=new pg.Pool({connectionString:process.env.DATABASE_URL});
-await initMinecraft(db);await initPrivateTemplate(db);await initTickets(db);await initPanels(db);
+await initMinecraft(db);await initPrivateTemplate(db);await initTickets(db);await initPanels(db);await initWhitelistChannel(db);
 await db.query("CREATE TABLE IF NOT EXISTS pv_cases(id bigserial PRIMARY KEY,guild text,actor text,target text,action text,reason text,created timestamptz DEFAULT now()); CREATE TABLE IF NOT EXISTS pv_template_limits(guild text PRIMARY KEY,updated timestamptz);");
 let client=null;
 if(enabled){
  if(!process.env.DISCORD_TOKEN)throw Error('Missing authorized Discord application token.');
- client=new Client({intents:[I.Guilds,I.GuildMembers]});
+ client=new Client({intents:[I.Guilds,I.GuildMembers,...(whitelistChannelEnabled?[I.GuildMessages,I.MessageContent]:[])]});
  const cmd=(name,desc)=>new SlashCommandBuilder().setName(name).setDescription(desc).setDMPermission(false);
  const template=cmd('template','Private SMP layout').setDefaultMemberPermissions(P.Administrator).addSubcommand(s=>s.setName('preview').setDescription('Preview the private SMP layout')).addSubcommand(s=>s.setName('setup').setDescription('Create private channels and roles (server owner only)').addStringOption(o=>o.setName('confirm').setDescription('Type APPLY').setRequired(true)).addStringOption(o=>o.setName('style').setDescription('Channel style').addChoices(...['modern','luxury','cosmic','minimal','professional','classic'].map(v=>({name:v,value:v})))));
  const moderate=cmd('moderation','Single-member moderation');
@@ -26,7 +27,8 @@ if(enabled){
   if(name==='timeout')s.addIntegerOption(o=>o.setName('minutes').setDescription('Minutes').setRequired(true).setMinValue(1).setMaxValue(1440));
   if(name==='kick'||name==='ban')s.addStringOption(o=>o.setName('confirm').setDescription('Type CONFIRM').setRequired(true));return s;
  });
- const commands=[minecraftCommand(),template,moderate,ticketCommand(),panelCommand()];
+ const commands=[minecraftCommand(),template,moderate,ticketCommand(),panelCommand(),whitelistChannelCommand()];
+ if(whitelistChannelEnabled){client.on(Events.MessageCreate,msg=>handleWhitelistMessage(msg,db,guild).catch(e=>console.error("Whitelist message handling failed",e.code||"error")));startWhitelistNotifications(client,db,guild);}
  client.on(Events.ChannelDelete,ch=>ticketChannelDeleted(db,ch).catch(e=>console.error("Ticket channel cleanup failed",e.code||"error")));
  client.once(Events.ClientReady,async()=>{
   const g=client.guilds.cache.get(guild);if(!g){console.error('Authorized configured guild not available.');return;}
@@ -36,6 +38,7 @@ if(enabled){
  client.on(Events.InteractionCreate,async i=>{
   if(i.guildId!==guild)return;
   try{
+   if(await handleWhitelistChannelCommand(i,db))return;
    if(await handlePanel(i,db))return;
    if(await handleTicket(i,db))return;
    if(!i.isChatInputCommand())return;
